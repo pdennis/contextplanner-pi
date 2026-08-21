@@ -16,7 +16,7 @@
  * Requires EXA_API_KEY env var only when plan_research is used.
  */
 
-import { AuthStorage, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { getAgentDir, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 import { Text as TUIText } from "@earendil-works/pi-tui";
 import { spawn } from "node:child_process";
@@ -126,11 +126,30 @@ interface ExaSearchResponse {
   autopromptString?: string;
 }
 
-// AuthStorage-backed API key (checks stored key first, then env var)
-const authStorage = AuthStorage.create();
+// AuthStorage is not exported from the public pi-coding-agent index, so
+// read/write the auth.json file directly (same store pi itself uses).
+const AUTH_PATH = join(getAgentDir(), "auth.json");
+
+interface StoredCredential {
+  type?: string;
+  key?: string;
+}
+
+function readAuthData(): Record<string, StoredCredential> {
+  try {
+    return JSON.parse(readFileSync(AUTH_PATH, "utf-8")) as Record<string, StoredCredential>;
+  } catch {
+    return {};
+  }
+}
+
+function writeAuthData(data: Record<string, unknown>): void {
+  mkdirSync(dirname(AUTH_PATH), { recursive: true });
+  writeFileSync(AUTH_PATH, JSON.stringify(data, null, 2), { mode: 0o600 });
+}
 
 function getExaApiKey(): string {
-  const cred = authStorage.get(EXA_PROVIDER);
+  const cred = readAuthData()[EXA_PROVIDER];
   if (cred?.type === "api_key" && cred.key) return cred.key;
   const envKey = process.env.EXA_API_KEY;
   if (envKey) return envKey;
@@ -141,7 +160,7 @@ function getExaApiKey(): string {
 }
 
 function hasExaApiKey(): boolean {
-  const cred = authStorage.get(EXA_PROVIDER);
+  const cred = readAuthData()[EXA_PROVIDER];
   if (cred?.type === "api_key" && cred.key) return true;
   return Boolean(process.env.EXA_API_KEY);
 }
@@ -428,7 +447,7 @@ export default function contextPlannerExtension(pi: ExtensionAPI): void {
       }
       const key = await ctx.ui.input("Exa API Key", "Paste your Exa API key");
       if (key?.trim()) {
-        authStorage.set(EXA_PROVIDER, { type: "api_key", key: key.trim() });
+        writeAuthData({ ...readAuthData(), [EXA_PROVIDER]: { type: "api_key", key: key.trim() } });
         exaAvailable = true;
         ctx.ui.notify("Exa API key saved. Web research is now available.", "info");
       } else {
@@ -440,7 +459,9 @@ export default function contextPlannerExtension(pi: ExtensionAPI): void {
   pi.registerCommand("exa-logout", {
     description: "Remove your stored Exa API key",
     handler: async (_args, ctx) => {
-      authStorage.remove(EXA_PROVIDER);
+      const authData = readAuthData();
+      delete authData[EXA_PROVIDER];
+      writeAuthData(authData);
       exaAvailable = hasExaApiKey();
       ctx.ui.notify(
         process.env.EXA_API_KEY
@@ -1259,8 +1280,8 @@ export default function contextPlannerExtension(pi: ExtensionAPI): void {
   // ── Session startup / state restoration ────────────────────────────────────
 
   pi.on("session_start", async (_event, ctx) => {
-    // Check exa availability
-    authStorage.reload(); // pick up changes from other sessions
+    // Check exa availability (readAuthData reads fresh from disk each call,
+    // picking up changes from other sessions)
     exaAvailable = hasExaApiKey();
     if (!exaAvailable && ctx.hasUI) {
       // First-boot prompt: offer to set the key now
@@ -1271,7 +1292,7 @@ export default function contextPlannerExtension(pi: ExtensionAPI): void {
       if (setup) {
         const key = await ctx.ui.input("Exa API Key", "Paste your Exa API key");
         if (key?.trim()) {
-          authStorage.set(EXA_PROVIDER, { type: "api_key", key: key.trim() });
+          writeAuthData({ ...readAuthData(), [EXA_PROVIDER]: { type: "api_key", key: key.trim() } });
           exaAvailable = true;
           ctx.ui.notify("Exa API key saved. Web research is ready.", "info");
         }
